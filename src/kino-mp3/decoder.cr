@@ -40,7 +40,7 @@ module Kino::MP3
       property scalefac_scale : Int32 = 0
       property count1table_select : Int32 = 0
       property scf_long = StaticArray(Int32, 22).new(0)
-      property scf_short = Array(StaticArray(Int32, 3)).new(13) { StaticArray(Int32, 3).new(0) }
+      property scf_short = Array(Array(Int32)).new(13) { Array(Int32).new(3, 0) }
     end
 
     @io : IO
@@ -49,7 +49,7 @@ module Kino::MP3
     @res_len : Int32 = 0
     @overlap : Array(Array(Array(Float64)))
     @synth_v : Array(Array(Float64))
-    @scfsi : Array(StaticArray(Int32, 4))
+    @scfsi : Array(Array(Int32))
 
     @pcm_buf : Slice(Float32) = Slice(Float32).empty
     @pcm_frames : Int32 = 0
@@ -61,7 +61,7 @@ module Kino::MP3
     def initialize(@io : IO)
       @overlap = Array(Array(Array(Float64))).new(2) { Array(Array(Float64)).new(32) { Array(Float64).new(18, 0.0) } }
       @synth_v = Array(Array(Float64)).new(2) { Array(Float64).new(1024, 0.0) }
-      @scfsi = Array(StaticArray(Int32, 4)).new(2) { StaticArray(Int32, 4).new(0) }
+      @scfsi = Array(Array(Int32)).new(2) { Array(Int32).new(4, 0) }
 
       @start_offset = begin
         @io.pos.to_i64
@@ -307,7 +307,7 @@ module Kino::MP3
         if @res_len + main_slice.size > @reservoir.size
           drop = @res_len + main_slice.size - @reservoir.size
           keep = @res_len - drop
-          @reservoir.copy_from(@reservoir[drop, keep]) if keep > 0
+          @reservoir.move_from(@reservoir[drop, keep]) if keep > 0
           @res_len = Math.max(0, keep)
         end
         frame_main_start = @res_len
@@ -744,7 +744,7 @@ module Kino::MP3
         32.times do |j|
           sum = 0.0
           16.times { |k| sum += u[k * 32 + j] * Tables::PQMF_D[k * 32 + j] }
-          @pcm_buf[out_base + j * nch] = sum.clamp(-1.0, 1.0).to_f32
+          @pcm_buf[out_base + j * nch] = (sum * 2.0).clamp(-1.0, 1.0).to_f32
         end
       end
     end
