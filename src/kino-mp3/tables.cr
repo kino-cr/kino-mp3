@@ -8,6 +8,118 @@ module Kino::MP3
       [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
     ]
 
+    # Bitrate tables (kbps) for Layer II: [0] = MPEG-1, [1] = MPEG-2 / MPEG-2.5
+    L2_BITRATES = [
+      [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0],
+      [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+    ]
+
+    # ISO/IEC 11172-3 Table B.1 scalefactors for Layer II (63 valid entries, index 63 = 0.0)
+    L2_SCALEFACTORS = StaticArray(Float64, 64).new do |i|
+      i < 63 ? (2.0 ** ((3.0 - i) / 3.0)) : 0.0
+    end
+
+    # Layer II quantizer class (ISO/IEC 11172-3 Table B.4)
+    struct L2Quantizer
+      getter steps : Int32
+      getter bits : Int32
+      getter? grouped : Bool
+
+      def initialize(@steps : Int32, @bits : Int32, @grouped : Bool)
+      end
+    end
+
+    L2_QUANTIZERS = [
+      L2Quantizer.new(3, 5, true),       # 0
+      L2Quantizer.new(5, 7, true),       # 1
+      L2Quantizer.new(7, 3, false),      # 2
+      L2Quantizer.new(9, 10, true),      # 3
+      L2Quantizer.new(15, 4, false),     # 4
+      L2Quantizer.new(31, 5, false),     # 5
+      L2Quantizer.new(63, 6, false),     # 6
+      L2Quantizer.new(127, 7, false),    # 7
+      L2Quantizer.new(255, 8, false),    # 8
+      L2Quantizer.new(511, 9, false),    # 9
+      L2Quantizer.new(1023, 10, false),  # 10
+      L2Quantizer.new(2047, 11, false),  # 11
+      L2Quantizer.new(4095, 12, false),  # 12
+      L2Quantizer.new(8191, 13, false),  # 13
+      L2Quantizer.new(16383, 14, false), # 14
+      L2Quantizer.new(32767, 15, false), # 15
+      L2Quantizer.new(65535, 16, false), # 16
+    ]
+
+    # Layer II bit allocation subband entry: nbal bits + quantizer index per alloc value (1..2^nbal-1)
+    struct L2SubbandAlloc
+      getter nbal : Int32
+      getter quant_indices : Array(Int32)
+
+      def initialize(@nbal : Int32, @quant_indices : Array(Int32))
+      end
+    end
+
+    # Quantizer row definitions for ISO/IEC 11172-3 Tables B.2a-d & ISO/IEC 13818-3 Table B.1
+    private L2_ROW_AB_0 = L2SubbandAlloc.new(4, [0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    private L2_ROW_AB_1 = L2SubbandAlloc.new(4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16])
+    private L2_ROW_AB_2 = L2SubbandAlloc.new(3, [0, 1, 2, 3, 4, 5, 16])
+    private L2_ROW_AB_3 = L2SubbandAlloc.new(2, [0, 1, 16])
+
+    private L2_ROW_CD_0 = L2SubbandAlloc.new(4, [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    private L2_ROW_CD_1 = L2SubbandAlloc.new(3, [0, 1, 3, 4, 5, 6, 7])
+    private L2_ROW_M2_0 = L2SubbandAlloc.new(4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+    private L2_ROW_M2_2 = L2SubbandAlloc.new(2, [0, 1, 3])
+
+    # Layer II allocation tables:
+    #   0 = ISO/IEC 11172-3 Table B.2a (sblimit = 27)
+    #   1 = ISO/IEC 11172-3 Table B.2b (sblimit = 30)
+    #   2 = ISO/IEC 11172-3 Table B.2c (sblimit = 8)
+    #   3 = ISO/IEC 11172-3 Table B.2d (sblimit = 12)
+    #   4 = ISO/IEC 13818-3 Table B.1  (sblimit = 30, MPEG-2 LSF)
+    L2_ALLOC_TABLES = [
+      # Table B.2a (27 subbands)
+      Array(L2SubbandAlloc).new(27) do |sb|
+        if sb < 3
+          L2_ROW_AB_0
+        elsif sb < 11
+          L2_ROW_AB_1
+        elsif sb < 23
+          L2_ROW_AB_2
+        else
+          L2_ROW_AB_3
+        end
+      end,
+      # Table B.2b (30 subbands)
+      Array(L2SubbandAlloc).new(30) do |sb|
+        if sb < 3
+          L2_ROW_AB_0
+        elsif sb < 11
+          L2_ROW_AB_1
+        elsif sb < 23
+          L2_ROW_AB_2
+        else
+          L2_ROW_AB_3
+        end
+      end,
+      # Table B.2c (8 subbands)
+      Array(L2SubbandAlloc).new(8) do |sb|
+        sb < 2 ? L2_ROW_CD_0 : L2_ROW_CD_1
+      end,
+      # Table B.2d (12 subbands)
+      Array(L2SubbandAlloc).new(12) do |sb|
+        sb < 2 ? L2_ROW_CD_0 : L2_ROW_CD_1
+      end,
+      # ISO/IEC 13818-3 Table B.1 (30 subbands, MPEG-2/2.5)
+      Array(L2SubbandAlloc).new(30) do |sb|
+        if sb < 4
+          L2_ROW_M2_0
+        elsif sb < 11
+          L2_ROW_CD_1
+        else
+          L2_ROW_M2_2
+        end
+      end,
+    ]
+
     # Sample rates (Hz): [0]=MPEG-1, [1]=MPEG-2, [2]=MPEG-2.5
     SAMPLE_RATES = [
       [44_100, 48_000, 32_000],

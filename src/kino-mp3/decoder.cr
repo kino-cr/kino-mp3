@@ -10,6 +10,7 @@ module Kino::MP3
 
     private struct FrameHeader
       property mpeg_version : Int32 = 0 # 0=MPEG1, 1=MPEG2, 2=MPEG2.5
+      property layer : Int32 = 3        # 2=Layer II, 3=Layer III
       property lsf : Bool = false       # true for MPEG2 / MPEG2.5
       property has_crc : Bool = false
       property bitrate : Int32 = 0
@@ -55,6 +56,7 @@ module Kino::MP3
     @pcm_frames : Int32 = 0
     @pcm_cursor : Int32 = 0
     @eof : Bool = false
+    @layer : Int32 = 0
     @pending_header : FrameHeader? = nil
     @pending_header_bytes = Bytes.new(4, 0_u8)
 
@@ -71,7 +73,8 @@ module Kino::MP3
 
       skip_id3v2!
       hdr = find_next_frame_header!
-      raise Error.new("Not a valid MPEG Layer III stream") unless hdr
+      raise Error.new("Not a valid MPEG Layer II/III stream") unless hdr
+      @layer = hdr.layer
       @sample_rate = hdr.sample_rate
       @channels = hdr.channels
       @pending_header = hdr
@@ -233,7 +236,12 @@ module Kino::MP3
       ver_bits = (b1 >> 3) & 3_u8
       return if ver_bits == 1_u8 # reserved
       layer_bits = (b1 >> 1) & 3_u8
-      return unless layer_bits == 1_u8 # Layer III only
+      layer = case layer_bits
+              when 1_u8 then 3 # Layer III
+              when 2_u8 then 2 # Layer II
+              else           return nil
+              end
+      return if @layer != 0 && @layer != layer
 
       br_idx = (b2 >> 4).to_i
       sr_bits = ((b2 >> 2) & 3_u8).to_i
@@ -245,7 +253,7 @@ module Kino::MP3
                 else           2 # MPEG-2.5
                 end
       lsf = ver_idx != 0
-      bitrate = Tables::BITRATES[lsf ? 1 : 0][br_idx] * 1000
+      bitrate = (layer == 2 ? Tables::L2_BITRATES : Tables::BITRATES)[lsf ? 1 : 0][br_idx] * 1000
       sr = Tables::SAMPLE_RATES[ver_idx][sr_bits]
       return if bitrate == 0 || sr == 0
 
@@ -253,14 +261,33 @@ module Kino::MP3
       mode = (b3 >> 6).to_i
       mode_ext = ((b3 >> 4) & 3_u8).to_i
       ch = mode == 3 ? 1 : 2
-      frame_bytes = ((lsf ? 72 : 144) * bitrate) // sr + padding
-      side_bytes = lsf ? (ch == 1 ? 9 : 17) : (ch == 1 ? 17 : 32)
-      return if frame_bytes < 4 + side_bytes
+      has_crc = (b1 & 1_u8) == 0
+
+      if layer == 2
+        # Validate ISO/IEC 11172-3 MPEG-1 Layer II allowed bitrate/channel-mode combinations
+        unless lsf
+          if ch == 1
+            return if bitrate > 192_000
+          else
+            return if br_idx == 1 || br_idx == 2 || br_idx == 3 || br_idx == 5
+          end
+        end
+        frame_bytes = (144 * bitrate) // sr + padding
+        side_bytes = 0
+        samples_per_frame = 1152
+        return if frame_bytes < 4 + (has_crc ? 2 : 0)
+      else
+        frame_bytes = ((lsf ? 72 : 144) * bitrate) // sr + padding
+        side_bytes = lsf ? (ch == 1 ? 9 : 17) : (ch == 1 ? 17 : 32)
+        samples_per_frame = lsf ? 576 : 1152
+        return if frame_bytes < 4 + side_bytes
+      end
 
       h = FrameHeader.new
       h.mpeg_version = ver_idx
+      h.layer = layer
       h.lsf = lsf
-      h.has_crc = (b1 & 1_u8) == 0
+      h.has_crc = has_crc
       h.bitrate = bitrate
       h.sample_rate = sr
       h.sr_idx = ver_idx * 3 + sr_bits
@@ -270,7 +297,7 @@ module Kino::MP3
       h.channels = ch
       h.frame_bytes = frame_bytes
       h.side_bytes = side_bytes
-      h.samples_per_frame = lsf ? 576 : 1152
+      h.samples_per_frame = samples_per_frame
       h
     end
 
@@ -293,6 +320,13 @@ module Kino::MP3
 
         offset = hdr.has_crc ? 2 : 0
         next if offset + hdr.side_bytes > body_len
+
+        if hdr.layer == 2
+          decode_layer2_frame(body[offset..], hdr)
+          @pcm_frames = hdr.samples_per_frame
+          @pcm_cursor = 0
+          return true
+        end
 
         # Skip Xing / Info / VBRI metadata frames cleanly
         if xing_or_vbri_frame?(body, offset + hdr.side_bytes)
@@ -711,11 +745,170 @@ module Kino::MP3
       subbands
     end
 
-    private def synthesize_pqmf(ch : Int32, nch : Int32, base_frame : Int32, subbands : Array(Array(Float64))) : Nil
+    private def select_layer2_table(hdr : FrameHeader) : Array(Tables::L2SubbandAlloc)
+      return Tables::L2_ALLOC_TABLES[4] if hdr.lsf # ISO/IEC 13818-3 Table B.1
+
+      br_per_ch = (hdr.bitrate // 1000) // hdr.channels
+      if hdr.sample_rate == 48_000
+        br_per_ch >= 56 ? Tables::L2_ALLOC_TABLES[0] : Tables::L2_ALLOC_TABLES[2]
+      elsif hdr.sample_rate == 44_100
+        if br_per_ch >= 96
+          Tables::L2_ALLOC_TABLES[1]
+        elsif br_per_ch >= 56
+          Tables::L2_ALLOC_TABLES[0]
+        else
+          Tables::L2_ALLOC_TABLES[2]
+        end
+      else # 32_000 Hz
+        if br_per_ch >= 96
+          Tables::L2_ALLOC_TABLES[1]
+        elsif br_per_ch >= 56
+          Tables::L2_ALLOC_TABLES[0]
+        else
+          Tables::L2_ALLOC_TABLES[3]
+        end
+      end
+    end
+
+    private def decode_layer2_frame(body : Bytes, hdr : FrameHeader) : Nil
+      table = select_layer2_table(hdr)
+      sblimit = table.size
+      nch = hdr.channels
+      bound = hdr.mode == 1 ? Math.min(sblimit, (hdr.mode_ext + 1) * 4) : sblimit
+
+      br = SliceBitReader.new(body)
+
+      # 1. Bit allocation per subband & channel
+      alloc = Array(StaticArray(Int32, 2)).new(32) { StaticArray(Int32, 2).new(0) }
+      bound.times do |sb|
+        nbal = table[sb].nbal
+        row = alloc[sb]
+        nch.times { |ch| row[ch] = br.read_bits(nbal).to_i }
+        alloc[sb] = row
+      end
+      (bound...sblimit).each do |sb|
+        a = br.read_bits(table[sb].nbal).to_i
+        alloc[sb] = StaticArray[a, a]
+      end
+
+      # 2. Scale factor selection information (scfsi)
+      scfsi = Array(StaticArray(Int32, 2)).new(sblimit) { StaticArray(Int32, 2).new(0) }
+      sblimit.times do |sb|
+        row = scfsi[sb]
+        nch.times do |ch|
+          row[ch] = br.read_bits(2).to_i if alloc[sb][ch] != 0
+        end
+        scfsi[sb] = row
+      end
+
+      # 3. Scale factors (3 parts x 12 subband samples per subband & channel)
+      scf = Array(Array(StaticArray(Float64, 3))).new(sblimit) do
+        Array(StaticArray(Float64, 3)).new(2) { StaticArray(Float64, 3).new(0.0) }
+      end
+      sblimit.times do |sb|
+        nch.times do |ch|
+          next if alloc[sb][ch] == 0
+          case scfsi[sb][ch]
+          when 0
+            s0 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            s1 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            s2 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            scf[sb][ch] = StaticArray[s0, s1, s2]
+          when 1
+            s0 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            s2 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            scf[sb][ch] = StaticArray[s0, s0, s2]
+          when 2
+            s0 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            scf[sb][ch] = StaticArray[s0, s0, s0]
+          else # 3
+            s0 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            s1 = Tables::L2_SCALEFACTORS[br.read_bits(6).to_i]
+            scf[sb][ch] = StaticArray[s0, s1, s1]
+          end
+        end
+      end
+
+      # 4. Dequantize 12 granules x 3 samples = 36 subband samples per subband
+      subbands = Array(Array(Array(Float64))).new(nch) do
+        Array(Array(Float64)).new(32) { Array(Float64).new(36, 0.0) }
+      end
+
+      12.times do |gr|
+        part = gr >> 2
+        base_ss = gr * 3
+
+        bound.times do |sb|
+          quant_indices = table[sb].quant_indices
+          nch.times do |ch|
+            a = alloc[sb][ch]
+            next if a == 0
+            q = Tables::L2_QUANTIZERS[quant_indices[a - 1]]
+            steps = q.steps
+            inv_steps = 1.0 / steps
+            offset_q = (steps - 1).to_f64
+            sf = scf[sb][ch][part]
+
+            if q.grouped?
+              code = br.read_bits(q.bits).to_i
+              3.times do |j|
+                s = code % steps
+                code //= steps
+                subbands[ch][sb][base_ss + j] = ((2.0 * s - offset_q) * inv_steps) * sf
+              end
+            else
+              3.times do |j|
+                s = br.read_bits(q.bits).to_i
+                subbands[ch][sb][base_ss + j] = ((2.0 * s - offset_q) * inv_steps) * sf
+              end
+            end
+          end
+        end
+
+        # Intensity stereo subbands (bound...sblimit): shared samples, per-channel scalefactors
+        (bound...sblimit).each do |sb|
+          a = alloc[sb][0]
+          next if a == 0
+          q = Tables::L2_QUANTIZERS[table[sb].quant_indices[a - 1]]
+          steps = q.steps
+          inv_steps = 1.0 / steps
+          offset_q = (steps - 1).to_f64
+          sf0 = scf[sb][0][part]
+          sf1 = scf[sb][1][part]
+
+          if q.grouped?
+            code = br.read_bits(q.bits).to_i
+            3.times do |j|
+              s = code % steps
+              code //= steps
+              val = (2.0 * s - offset_q) * inv_steps
+              subbands[0][sb][base_ss + j] = val * sf0
+              subbands[1][sb][base_ss + j] = val * sf1
+            end
+          else
+            3.times do |j|
+              s = br.read_bits(q.bits).to_i
+              val = (2.0 * s - offset_q) * inv_steps
+              subbands[0][sb][base_ss + j] = val * sf0
+              subbands[1][sb][base_ss + j] = val * sf1
+            end
+          end
+        end
+      end
+
+      # 5. Synthesize 36 subband samples x 32 bands = 1152 PCM samples per channel via PQMF
+      need = hdr.samples_per_frame * nch
+      @pcm_buf = Slice(Float32).new(need) if @pcm_buf.size < need
+      nch.times do |ch|
+        synthesize_pqmf(ch, nch, 0, subbands[ch], 36)
+      end
+    end
+
+    private def synthesize_pqmf(ch : Int32, nch : Int32, base_frame : Int32, subbands : Array(Array(Float64)), num_samples : Int32 = 18) : Nil
       v = @synth_v[ch]
       u = StaticArray(Float64, 512).new(0.0)
 
-      18.times do |ss|
+      num_samples.times do |ss|
         # Shift V right by 64
         i = 1023
         while i >= 64
