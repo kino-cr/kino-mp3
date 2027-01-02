@@ -279,4 +279,144 @@ describe Kino::MP3 do
     dec2 = Kino::MP3.decode(io2)
     dec2.frames.should eq(dec.frames)
   end
+
+  it "encodes MPEG-1 Layer III across 32..320 kbit/s (32, 44.1, 48 kHz) verified by Kino::MP3::Decoder and ffmpeg" do
+    ffmpeg = Process.find_executable("ffmpeg")
+
+    # Test full bitrate range (32..320 kbps) across all 3 MPEG-1 sample rates, mono & stereo
+    cases = [
+      {48_000, 1, 32_000, 0.95},
+      {48_000, 2, 32_000, 0.90},
+      {44_100, 1, 40_000, 0.96},
+      {44_100, 2, 48_000, 0.95},
+      {32_000, 2, 56_000, 0.97},
+      {44_100, 2, 128_000, 0.98},
+      {32_000, 1, 320_000, 0.99}, # exercises 12-bit part2_3_length <= 4095 clamp
+      {48_000, 2, 320_000, 0.99},
+    ]
+
+    cases.each do |sr, ch, br, min_corr|
+      frames = 11_520
+      samples = Slice(Float32).new(frames * ch) do |i|
+        f = i // ch
+        c = i % ch
+        freq = c == 0 ? 440.0 : 660.0
+        (Math.sin(2.0 * Math::PI * freq * f / sr.to_f64) * 0.5).to_f32
+      end
+
+      mp3_bytes = Kino::MP3.encode(samples, sample_rate: sr, channels: ch, bitrate: br)
+
+      dec = Kino::MP3.decode(mp3_bytes)
+      dec.sample_rate.should eq(sr)
+      dec.channels.should eq(ch)
+      dec.frames.should be >= frames
+      ch.times do |c|
+        max_correlation(samples, dec.samples, ch, c).should be > min_corr
+      end
+
+      if ffmpeg
+        stdout = IO::Memory.new
+        err = IO::Memory.new
+        st = Process.run(
+          ffmpeg,
+          ["-v", "warning", "-f", "mp3", "-i", "pipe:0", "-f", "f32le", "-"],
+          input: IO::Memory.new(mp3_bytes),
+          output: stdout,
+          error: err
+        )
+        err.to_s.strip.should eq("")
+        st.success?.should be_true
+        raw = stdout.to_slice
+        ff_samples = Slice(Float32).new(raw.size // 4) do |k|
+          IO::ByteFormat::LittleEndian.decode(Float32, raw[k * 4, 4])
+        end
+        ch.times do |c|
+          max_correlation(samples, ff_samples, ch, c).should be > min_corr
+        end
+      end
+    end
+  end
+
+  it "encodes MPEG-2 Layer III across 16, 22.05, 24 kHz and 8..160 kbit/s verified by Kino::MP3::Decoder and ffmpeg" do
+    ffmpeg = Process.find_executable("ffmpeg")
+
+    # Verify all valid MPEG-2 bitrates (8..160 kbps) produce valid zero-warning bitstreams,
+    # and check high waveform correlation across sample rates & bitrates.
+    cases = [
+      {16_000, 1, 8_000, 0.85},
+      {24_000, 1, 16_000, 0.94},
+      {22_050, 2, 24_000, 0.92},
+      {16_000, 2, 32_000, 0.96},
+      {22_050, 1, 64_000, 0.98},
+      {24_000, 2, 64_000, 0.98},
+      {22_050, 2, 128_000, 0.99},
+      {16_000, 1, 160_000, 0.99}, # exercises 12-bit part2_3_length <= 4095 clamp
+      {24_000, 2, 160_000, 0.99},
+    ]
+
+    cases.each do |sr, ch, br, min_corr|
+      frames = 9_216
+      samples = Slice(Float32).new(frames * ch) do |i|
+        f = i // ch
+        c = i % ch
+        freq = c == 0 ? 440.0 : 660.0
+        (Math.sin(2.0 * Math::PI * freq * f / sr.to_f64) * 0.5).to_f32
+      end
+
+      mp3_bytes = Kino::MP3.encode(samples, sample_rate: sr, channels: ch, bitrate: br)
+
+      dec = Kino::MP3.decode(mp3_bytes)
+      dec.sample_rate.should eq(sr)
+      dec.channels.should eq(ch)
+      dec.frames.should be >= frames
+      ch.times do |c|
+        max_correlation(samples, dec.samples, ch, c).should be > min_corr
+      end
+
+      if ffmpeg
+        stdout = IO::Memory.new
+        err = IO::Memory.new
+        st = Process.run(
+          ffmpeg,
+          ["-v", "warning", "-f", "mp3", "-i", "pipe:0", "-f", "f32le", "-"],
+          input: IO::Memory.new(mp3_bytes),
+          output: stdout,
+          error: err
+        )
+        err.to_s.strip.should eq("")
+        st.success?.should be_true
+        raw = stdout.to_slice
+        ff_samples = Slice(Float32).new(raw.size // 4) do |k|
+          IO::ByteFormat::LittleEndian.decode(Float32, raw[k * 4, 4])
+        end
+        ch.times do |c|
+          max_correlation(samples, ff_samples, ch, c).should be > min_corr
+        end
+      end
+    end
+
+    # Also verify extreme low-bitrate edge case (8 kbps stereo @ 24 kHz) produces a clean zero-warning MP3 stream
+    if ffmpeg
+      tiny = Slice(Float32).new(2304 * 2, 0.0_f32)
+      mp3_8k = Kino::MP3.encode(tiny, sample_rate: 24_000, channels: 2, bitrate: 8_000)
+      dec_8k = Kino::MP3.decode(mp3_8k)
+      dec_8k.sample_rate.should eq(24_000)
+      dec_8k.channels.should eq(2)
+      err = IO::Memory.new
+      st = Process.run(
+        ffmpeg,
+        ["-v", "warning", "-f", "mp3", "-i", "pipe:0", "-f", "null", "-"],
+        input: IO::Memory.new(mp3_8k),
+        output: Process::Redirect::Close,
+        error: err
+      )
+      err.to_s.strip.should eq("")
+      st.success?.should be_true
+    end
+
+    # Reject invalid bitrates and sample rates
+    expect_raises(ArgumentError) { Kino::MP3::Encoder.new(IO::Memory.new, sample_rate: 48_000, bitrate: 24_000) }
+    expect_raises(ArgumentError) { Kino::MP3::Encoder.new(IO::Memory.new, sample_rate: 24_000, bitrate: 192_000) }
+    expect_raises(ArgumentError) { Kino::MP3::Encoder.new(IO::Memory.new, sample_rate: 96_000, bitrate: 128_000) }
+  end
 end

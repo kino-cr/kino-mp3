@@ -1,18 +1,21 @@
 module Kino::MP3
-  # Pure-Crystal MPEG-1 Layer III (MP3) CBR audio encoder operating on any Crystal `IO`.
-  # Uses a 32-band PQMF analysis filterbank, 36-point forward MDCT, ISO/IEC 11172-3
-  # Huffman coding (tables 1..31 + count1 A/B), and binary-search `global_gain` rate control.
+  # Pure-Crystal MPEG-1 & MPEG-2 Layer III (MP3) CBR audio encoder operating on any Crystal `IO`.
+  # Supports MPEG-1 (`32, 44.1, 48 kHz`, `32..320 kbit/s`) and MPEG-2 (`16, 22.05, 24 kHz`, `8..160 kbit/s`)
+  # mono and stereo streams using a 32-band PQMF analysis filterbank, 36-point forward MDCT,
+  # ISO/IEC 11172-3 & 13818-3 Huffman coding (tables 1..31 + count1 A/B), and binary-search `global_gain` rate control.
   class Encoder
     FRAME_SAMPLES = 1152
 
     getter sample_rate : Int32
     getter channels : Int32
     getter bitrate : Int32
+    getter frame_samples : Int32
     getter frames_encoded : Int64 = 0_i64
     getter? finished : Bool = false
 
     @io : IO
-    @sr_idx : Int32
+    @lsf : Bool
+    @sr_bits : Int32
     @br_idx : Int32
     @slot_rem : Int32 = 0
     @sfb_long : Array(Int32)
@@ -33,25 +36,36 @@ module Kino::MP3
     end
 
     def initialize(@io : IO, *, @sample_rate : Int32 = 48_000, @channels : Int32 = 2,
-                   @bitrate : Int32 = 192_000)
+                   bitrate : Int32? = nil)
       raise ArgumentError.new("MP3 supports 1 or 2 channels, got #{@channels}") unless @channels == 1 || @channels == 2
-      @sr_idx = case @sample_rate
-                when 44_100 then 0
-                when 48_000 then 1
-                when 32_000 then 2
-                else             raise ArgumentError.new("MPEG-1 MP3 supports 32000, 44100, or 48000 Hz, got #{@sample_rate}")
-                end
+      @lsf, @sr_bits, sfb_idx = case @sample_rate
+                                when 44_100 then {false, 0, 0}
+                                when 48_000 then {false, 1, 1}
+                                when 32_000 then {false, 2, 2}
+                                when 22_050 then {true, 0, 3}
+                                when 24_000 then {true, 1, 4}
+                                when 16_000 then {true, 2, 5}
+                                else
+                                  raise ArgumentError.new("MP3 supports 16000, 22050, 24000, 32000, 44100, or 48000 Hz, got #{@sample_rate}")
+                                end
+      @bitrate = bitrate || (@lsf ? 64_000 : 192_000)
+      raise ArgumentError.new("Unsupported MP3 bitrate: #{@bitrate} bps") unless @bitrate % 1000 == 0
       kbps = @bitrate // 1000
-      br_idx = Tables::BITRATES[0].index(kbps)
-      raise ArgumentError.new("Unsupported MPEG-1 MP3 bitrate: #{@bitrate} bps") unless br_idx && br_idx >= 5 && br_idx <= 14
+      br_table = Tables::BITRATES[@lsf ? 1 : 0]
+      br_idx = br_table.index(kbps)
+      unless br_idx && br_idx >= 1 && br_idx <= 14
+        ver = @lsf ? "MPEG-2" : "MPEG-1"
+        raise ArgumentError.new("Unsupported #{ver} MP3 bitrate: #{@bitrate} bps")
+      end
       @br_idx = br_idx
-      @sfb_long = Tables::SFB_LONG[@sr_idx]
+      @frame_samples = @lsf ? 576 : 1152
+      @sfb_long = Tables::SFB_LONG[sfb_idx]
 
       @pqmf_fifo = Array(Array(Float64)).new(@channels) { Array(Float64).new(512, 0.0) }
       @mdct_prev = Array(Array(Array(Float64))).new(@channels) do
         Array(Array(Float64)).new(32) { Array(Float64).new(18, 0.0) }
       end
-      @pending = Array(Float32).new(FRAME_SAMPLES * @channels * 2)
+      @pending = Array(Float32).new(@frame_samples * @channels * 2)
     end
 
     # Creates an `Encoder`, yields it to the block, and automatically calls `#finish`
@@ -64,14 +78,14 @@ module Kino::MP3
     end
 
     # Feeds interleaved `Float32` PCM samples in `[-1.0, 1.0]` and writes complete
-    # 1152-sample MPEG-1 Layer III frames to *io*.
+    # MPEG-1 (1152-sample) or MPEG-2 (576-sample) Layer III frames to *io*.
     def write_interleaved(samples : Slice(Float32)) : Nil
       raise Error.new("MP3 encoder is already finished") if @finished
       raise ArgumentError.new("Interleaved sample count must be a multiple of channels (#{@channels})") unless samples.size % @channels == 0
       return if samples.empty?
 
       @pending.concat(samples)
-      stride = FRAME_SAMPLES * @channels
+      stride = @frame_samples * @channels
       consumed = 0
       while consumed + stride <= @pending.size
         encode_frame(@pending.to_unsafe + consumed)
@@ -80,10 +94,10 @@ module Kino::MP3
       @pending.delete_at(0, consumed) if consumed > 0
     end
 
-    # Flushes remaining buffered samples (zero-padded) plus 1 trailing filterbank flush frame.
+    # Flushes remaining buffered samples (zero-padded) plus trailing filterbank flush frame(s).
     def finish : Nil
       return if @finished
-      stride = FRAME_SAMPLES * @channels
+      stride = @frame_samples * @channels
       if !@pending.empty?
         while @pending.size < stride
           @pending << 0.0_f32
@@ -93,15 +107,16 @@ module Kino::MP3
       end
       if @frames_encoded > 0
         zeros = Slice(Float32).new(stride, 0.0_f32)
-        encode_frame(zeros.to_unsafe)
+        (@lsf ? 2 : 1).times { encode_frame(zeros.to_unsafe) }
       end
       @io.flush
       @finished = true
     end
 
     private def encode_frame(pcm_ptr : Pointer(Float32)) : Nil
-      # Exact CBR padding calculation (needed for 44100 Hz)
-      num = 144 * @bitrate
+      # Exact CBR padding calculation (needed for 44100 Hz and 22050 Hz)
+      slot_mult = @lsf ? 72 : 144
+      num = slot_mult * @bitrate
       base_size = num // @sample_rate
       rem = num % @sample_rate
       padding = 0
@@ -111,27 +126,28 @@ module Kino::MP3
         padding = 1
       end
       frame_bytes = base_size + padding
-      side_bytes = @channels == 1 ? 17 : 32
+      side_bytes = @lsf ? (@channels == 1 ? 9 : 17) : (@channels == 1 ? 17 : 32)
+      num_gr = @lsf ? 1 : 2
       main_data_bytes = frame_bytes - 4 - side_bytes
       total_main_bits = main_data_bytes * 8
 
-      # Step 1: PQMF analysis + 36-point forward MDCT -> 2 granules x channels x 576 MDCT lines
-      mdct_lines = Array(Array(Array(Float64))).new(2) do |gr|
+      # Step 1: PQMF analysis + 36-point forward MDCT -> num_gr x channels x 576 MDCT lines
+      mdct_lines = Array(Array(Array(Float64))).new(num_gr) do |gr|
         Array(Array(Float64)).new(@channels) do |ch|
           analyze_granule(pcm_ptr, gr, ch)
         end
       end
 
-      # Step 2: Quantize & Huffman-encode each (gr, ch) within its bit budget
-      side_info = Array(Array(GranuleSideInfo)).new(2) { Array(GranuleSideInfo).new(@channels) { GranuleSideInfo.new } }
+      # Step 2: Quantize & Huffman-encode each (gr, ch) within its bit budget (<= 4095 for 12-bit part2_3_length)
+      side_info = Array(Array(GranuleSideInfo)).new(num_gr) { Array(GranuleSideInfo).new(@channels) { GranuleSideInfo.new } }
       main_bw = BitWriter.new(main_data_bytes + 16)
-      budget_per_gr_ch = total_main_bits // (2 * @channels)
+      budget_per_gr_ch = total_main_bits // (num_gr * @channels)
 
-      2.times do |gr|
+      num_gr.times do |gr|
         @channels.times do |ch|
-          remaining_slots = (2 - gr) * @channels - ch
+          remaining_slots = (num_gr - gr) * @channels - ch
           avail_bits = total_main_bits - main_bw.total_bits
-          target_bits = Math.min(avail_bits, Math.max(budget_per_gr_ch, avail_bits // remaining_slots))
+          target_bits = Math.min(4095, Math.min(avail_bits, Math.max(budget_per_gr_ch, avail_bits // remaining_slots)))
           si, gr_bits = encode_granule(mdct_lines[gr][ch], target_bits)
           side_info[gr][ch] = si
           write_granule_bits(main_bw, gr_bits)
@@ -141,14 +157,14 @@ module Kino::MP3
       main_bw.pad_to_bytes(main_data_bytes)
       main_bytes = main_bw.to_slice[0, main_data_bytes]
 
-      # Step 3: Write 4-byte MPEG-1 Layer III header + Side Info + Main Data
+      # Step 3: Write 4-byte MPEG-1 / MPEG-2 Layer III header + Side Info + Main Data
       hdr = BitWriter.new(frame_bytes)
       hdr.write_bits(0x7FF_u32, 11)                     # sync
-      hdr.write_bits(3_u32, 2)                          # MPEG-1
+      hdr.write_bits(@lsf ? 2_u32 : 3_u32, 2)           # MPEG-2 (2) or MPEG-1 (3)
       hdr.write_bits(1_u32, 2)                          # Layer III
       hdr.write_bits(1_u32, 1)                          # no CRC
       hdr.write_bits(@br_idx.to_u32, 4)                 # bitrate index
-      hdr.write_bits(@sr_idx.to_u32, 2)                 # sample rate index
+      hdr.write_bits(@sr_bits.to_u32, 2)                # sample rate index
       hdr.write_bits(padding.to_u32, 1)                 # padding
       hdr.write_bits(0_u32, 1)                          # private
       hdr.write_bits(@channels == 1 ? 3_u32 : 0_u32, 2) # mono (3) or stereo (0)
@@ -158,23 +174,28 @@ module Kino::MP3
       hdr.write_bits(0_u32, 2)                          # emphasis
 
       # Side info
-      hdr.write_bits(0_u32, 9)                      # main_data_begin = 0
-      hdr.write_bits(0_u32, @channels == 1 ? 5 : 3) # private_bits
-      hdr.write_bits(0_u32, 4 * @channels)          # scfsi = 0
+      if @lsf
+        hdr.write_bits(0_u32, 8)                      # main_data_begin = 0
+        hdr.write_bits(0_u32, @channels == 1 ? 1 : 2) # private_bits
+      else
+        hdr.write_bits(0_u32, 9)                      # main_data_begin = 0
+        hdr.write_bits(0_u32, @channels == 1 ? 5 : 3) # private_bits
+        hdr.write_bits(0_u32, 4 * @channels)          # scfsi = 0
+      end
 
-      2.times do |gr|
+      num_gr.times do |gr|
         @channels.times do |ch|
           si = side_info[gr][ch]
           hdr.write_bits(si.part2_3_length.to_u32, 12)
           hdr.write_bits(si.big_values.to_u32, 9)
           hdr.write_bits(si.global_gain.to_u32, 8)
-          hdr.write_bits(0_u32, 4) # scalefac_compress = 0
-          hdr.write_bits(0_u32, 1) # window_switching_flag = 0
+          hdr.write_bits(0_u32, @lsf ? 9 : 4) # scalefac_compress = 0 (zero scalefactor bits)
+          hdr.write_bits(0_u32, 1)            # window_switching_flag = 0
           3.times { |r| hdr.write_bits(si.table_select[r].to_u32, 5) }
           hdr.write_bits(si.region0_count.to_u32, 4)
           hdr.write_bits(si.region1_count.to_u32, 3)
-          hdr.write_bits(0_u32, 1) # preflag = 0
-          hdr.write_bits(0_u32, 1) # scalefac_scale = 0
+          hdr.write_bits(0_u32, 1) unless @lsf # preflag = 0 (MPEG-1 only)
+          hdr.write_bits(0_u32, 1)             # scalefac_scale = 0
           hdr.write_bits(si.count1table_select.to_u32, 1)
         end
       end
@@ -272,7 +293,7 @@ module Kino::MP3
         max_xr = a if a > max_xr
       end
 
-      if max_xr < 1e-9 || max_bits < 16
+      if max_xr < 1e-9 || max_bits < 4
         si = GranuleSideInfo.new
         si.global_gain = 100
         return {si, BitWriter.new(4)}
@@ -511,16 +532,16 @@ module Kino::MP3
     end
   end
 
-  # Encodes interleaved `Float32` PCM samples to *io* as MPEG-1 Layer III (MP3).
+  # Encodes interleaved `Float32` PCM samples to *io* as MPEG-1 or MPEG-2 Layer III (MP3).
   def self.encode(io : IO, samples : Slice(Float32), *, sample_rate : Int32 = 48_000, channels : Int32 = 2,
-                  bitrate : Int32 = 192_000) : Nil
+                  bitrate : Int32? = nil) : Nil
     enc = Encoder.new(io, sample_rate: sample_rate, channels: channels, bitrate: bitrate)
     enc.write_interleaved(samples)
     enc.finish
   end
 
   def self.encode(samples : Slice(Float32), *, sample_rate : Int32 = 48_000, channels : Int32 = 2,
-                  bitrate : Int32 = 192_000) : Bytes
+                  bitrate : Int32? = nil) : Bytes
     io = IO::Memory.new(samples.size // 4 + 4096)
     encode(io, samples, sample_rate: sample_rate, channels: channels, bitrate: bitrate)
     io.to_slice
