@@ -250,4 +250,33 @@ describe Kino::MP3 do
     seek_buf = Slice(Float32).new(1152 * 2)
     dec.read(seek_buf).should eq(1152)
   end
+
+  it "auto-finishes streams with Encoder.open, returns block value, and tolerates manual finish" do
+    frames = 4_000
+    samples = Slice(Float32).new(frames * 2) do |i|
+      (Math.sin(2.0 * Math::PI * 440.0 * (i // 2) / 48_000.0) * 0.5).to_f32
+    end
+
+    io = IO::Memory.new
+    ret = Kino::MP3::Encoder.open(io, sample_rate: 48_000, channels: 2, bitrate: 192_000) do |enc|
+      enc.write_interleaved(samples)
+      :mp3_done
+    end
+    ret.should eq(:mp3_done)
+    io.rewind
+    dec = Kino::MP3.decode(io)
+    dec.sample_rate.should eq(48_000)
+    dec.channels.should eq(2)
+    dec.frames.should be >= frames
+
+    io2 = IO::Memory.new
+    Kino::MP3::Encoder.open(io2, sample_rate: 48_000, channels: 2, bitrate: 192_000) do |enc|
+      enc.write_interleaved(samples)
+      enc.finish
+      123
+    end.should eq(123)
+    io2.rewind
+    dec2 = Kino::MP3.decode(io2)
+    dec2.frames.should eq(dec.frames)
+  end
 end

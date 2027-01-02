@@ -54,6 +54,15 @@ module Kino::MP3
       @pending = Array(Float32).new(FRAME_SAMPLES * @channels * 2)
     end
 
+    # Creates an `Encoder`, yields it to the block, and automatically calls `#finish`
+    # on normal completion. Returns the block's value.
+    def self.open(*args, **kwargs, &)
+      encoder = new(*args, **kwargs)
+      result = yield encoder
+      encoder.finish
+      result
+    end
+
     # Feeds interleaved `Float32` PCM samples in `[-1.0, 1.0]` and writes complete
     # 1152-sample MPEG-1 Layer III frames to *io*.
     def write_interleaved(samples : Slice(Float32)) : Nil
